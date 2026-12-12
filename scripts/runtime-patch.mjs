@@ -219,31 +219,52 @@ function validateSharedLsArgs(readVendorFile, serverTree, spread) {
     unsupported(defaultsFile, 'baseLsArgs must return a literal args array');
   const elements = helper.body.statements[0].expression.elements;
   const opts = helper.parameters[0].name.text;
-  // The only spread in the inspected helper is its optional legacy CSRF flag.
+  // The only spreads in the inspected helper are optional legacy CSRF and HTTP server port flags.
   for (const element of elements.filter(ts.isSpreadElement)) {
     const value = element.expression;
     const conditional = ts.isParenthesizedExpression(value) && value.expression;
-    const property = (node) =>
+    const property = (node, name) =>
       ts.isPropertyAccessExpression(node) &&
       ts.isIdentifier(node.expression) &&
       node.expression.text === opts &&
-      node.name.text === 'csrfToken';
-    if (
-      !conditional ||
-      !ts.isConditionalExpression(conditional) ||
-      !ts.isBinaryExpression(conditional.condition) ||
-      !property(conditional.condition.left) ||
-      conditional.condition.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-      !ts.isIdentifier(conditional.condition.right) ||
-      conditional.condition.right.text !== 'undefined' ||
-      !ts.isArrayLiteralExpression(conditional.whenTrue) ||
-      conditional.whenTrue.elements.length !== 2 ||
-      !ts.isStringLiteral(conditional.whenTrue.elements[0]) ||
-      conditional.whenTrue.elements[0].text !== '--csrf_token' ||
-      !property(conditional.whenTrue.elements[1]) ||
-      !ts.isArrayLiteralExpression(conditional.whenFalse) ||
-      conditional.whenFalse.elements.length
-    )
+      node.name.text === name;
+    const isStringOfProp = (node, name) =>
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'String' &&
+      node.arguments.length === 1 &&
+      property(node.arguments[0], name);
+    const isValidCsrf =
+      conditional &&
+      ts.isConditionalExpression(conditional) &&
+      ts.isBinaryExpression(conditional.condition) &&
+      property(conditional.condition.left, 'csrfToken') &&
+      conditional.condition.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+      ts.isIdentifier(conditional.condition.right) &&
+      conditional.condition.right.text === 'undefined' &&
+      ts.isArrayLiteralExpression(conditional.whenTrue) &&
+      conditional.whenTrue.elements.length === 2 &&
+      ts.isStringLiteral(conditional.whenTrue.elements[0]) &&
+      conditional.whenTrue.elements[0].text === '--csrf_token' &&
+      property(conditional.whenTrue.elements[1], 'csrfToken') &&
+      ts.isArrayLiteralExpression(conditional.whenFalse) &&
+      !conditional.whenFalse.elements.length;
+    const isValidHttpPort =
+      conditional &&
+      ts.isConditionalExpression(conditional) &&
+      ts.isBinaryExpression(conditional.condition) &&
+      property(conditional.condition.left, 'httpServerPort') &&
+      conditional.condition.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+      ts.isIdentifier(conditional.condition.right) &&
+      conditional.condition.right.text === 'undefined' &&
+      ts.isArrayLiteralExpression(conditional.whenTrue) &&
+      conditional.whenTrue.elements.length === 2 &&
+      ts.isStringLiteral(conditional.whenTrue.elements[0]) &&
+      conditional.whenTrue.elements[0].text === '--http_server_port' &&
+      isStringOfProp(conditional.whenTrue.elements[1], 'httpServerPort') &&
+      ts.isArrayLiteralExpression(conditional.whenFalse) &&
+      !conditional.whenFalse.elements.length;
+    if (!isValidCsrf && !isValidHttpPort)
       unsupported(defaultsFile, 'unrecognized spread in baseLsArgs');
   }
   for (const [flag, constant] of [
