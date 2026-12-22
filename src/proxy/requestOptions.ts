@@ -281,6 +281,9 @@ export function applyRequestOptions(
     }
   } else {
     result.stream = stream;
+    // Streams omit token usage unless it is requested; extraBody can still override this.
+    if (stream && format === 'openai' && result.stream_options === undefined)
+      result.stream_options = { include_usage: true };
     if (model.maxOutputTokens !== undefined) {
       if (format === 'openai' && result.max_completion_tokens !== undefined)
         result.max_completion_tokens = model.maxOutputTokens;

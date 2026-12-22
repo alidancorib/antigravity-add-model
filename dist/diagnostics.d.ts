@@ -23,6 +23,11 @@ export declare function beginDiagnosticRequest(input: {
     /** Usage belongs to the final attempted provider/model, not a sum of retry billing. */
     resetUsage(): void;
     observe(value: unknown, format: ApiFormat): void;
+    usage(): {
+        inputTokens?: number;
+        outputTokens?: number;
+        cachedTokens?: number;
+    };
     finish(result: {
         outcome: DiagnosticOutcome;
         status?: number;

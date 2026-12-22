@@ -260,7 +260,8 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
     let completed = false;
     let upstreamOutput = false;
     const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120000, 120000));
-    let failure = new UpstreamError('No configured model is currently available.', 503);
+    const noModelFailure = new UpstreamError('No configured model is currently available.', 503);
+    let failure = noModelFailure;
     let effectiveModel = primary;
     const diagnostic = (0, diagnostics_1.beginDiagnosticRequest)({
         model: primary.name,
@@ -268,6 +269,23 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
         stream: isStream,
         kind,
     });
+    const isFinal = (candidate) => {
+        const reason = candidate?.finishReason;
+        return !!reason && reason !== 'OTHER';
+    };
+    const usageFields = () => {
+        const { inputTokens, outputTokens, cachedTokens } = diagnostic.usage();
+        if (inputTokens === undefined && outputTokens === undefined)
+            return {};
+        return {
+            usageMetadata: {
+                promptTokenCount: inputTokens ?? 0,
+                candidatesTokenCount: outputTokens ?? 0,
+                totalTokenCount: (inputTokens ?? 0) + (outputTokens ?? 0),
+                ...(cachedTokens !== undefined ? { cachedContentTokenCount: cachedTokens } : {}),
+            },
+        };
+    };
     const writeCandidate = (candidate) => {
         if (signal.aborted || res.destroyed)
             throw new Error('Cancelled');
@@ -279,7 +297,7 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                 'Cache-Control': 'no-cache',
                 'X-Accel-Buffering': 'no',
             });
-        res.write(`data: ${JSON.stringify(envelope({ candidates: [routed] }, cloudEnvelope))}\n\n`);
+        res.write(`data: ${JSON.stringify(envelope({ candidates: [routed], ...(isFinal(candidate) ? usageFields() : {}) }, cloudEnvelope))}\n\n`);
     };
     try {
         const chain = buildFallbackChain(primary, allModels);
@@ -295,6 +313,9 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
             const circuitKey = JSON.stringify([model.name, model.apiUrl, model.apiFormat || model.provider]);
             if (!circuits.acquire(circuitKey, model.circuitBreaker)) {
                 counts.circuitSkips += 1;
+                // Keep a real upstream failure from an earlier model; only replace the generic text.
+                if (failure === noModelFailure)
+                    failure = new UpstreamError(`${model.displayName || model.name} is paused after repeated failures. Try again in up to ${Math.ceil((model.circuitBreaker?.cooldownMs ?? 30000) / 1000)}s or choose another model.`, 503);
                 continue;
             }
             if (modelIndex > 0)
@@ -309,6 +330,16 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
             const attemptsAllowed = retries + Math.max(0, accountCount - 1);
             for (let attempt = 0; attempt <= attemptsAllowed; attempt++) {
                 const stateKey = (0, crypto_1.randomUUID)();
+                // OpenAI-compatible usage arrives after the finish chunk, so that frame waits for it.
+                let heldFinal;
+                let streamDone = false;
+                const flushFinal = () => {
+                    if (heldFinal === undefined)
+                        return;
+                    const candidate = heldFinal;
+                    heldFinal = undefined;
+                    writeCandidate(candidate);
+                };
                 let replayReasoning = '';
                 const replayCalls = [];
                 let replayOverflow = false;
@@ -478,6 +509,8 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                                 terminal = true;
                                 // Some compatible endpoints omit finish_reason. Flush remaining
                                 // text/tools through validation, but never replay a finalized context.
+                                streamDone = true;
+                                flushFinal();
                                 if (format !== 'openai' || !shared_1.activeStreamContexts.has(stateKey))
                                     return;
                                 chunk = { choices: [{ delta: {}, finish_reason: 'stop' }] };
@@ -541,8 +574,13 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                                 if (mapped.finishReason && mapped.finishReason !== 'OTHER')
                                     finalReason = true;
                                 // A role-only or empty completion must not commit headers and prevent fallback.
-                                if (emitted)
-                                    writeCandidate(mapped);
+                                if (emitted) {
+                                    flushFinal();
+                                    if (format === 'openai' && !streamDone && isFinal(mapped))
+                                        heldFinal = mapped;
+                                    else
+                                        writeCandidate(mapped);
+                                }
                             }
                         };
                         const drain = () => {
@@ -570,6 +608,7 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                             buffer += '\n';
                         drain();
                         event();
+                        flushFinal();
                         if (!emitted)
                             throw new UpstreamError('Upstream returned an empty stream.');
                         if (!terminal)
@@ -638,8 +677,9 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                         else {
                             prepared.context.modelName = effectiveModel.name;
                             const routed = subagentRouting_1.subagentRouting.rewriteResponse(mapped, prepared.context, resolveSubagent);
+                            const response = { ...routed, ...usageFields() };
                             res.writeHead(200, { 'Content-Type': 'application/json' });
-                            res.end(JSON.stringify(envelope(routed, cloudEnvelope)));
+                            res.end(JSON.stringify(envelope(response, cloudEnvelope)));
                         }
                     }
                     // Do not retain partial, failed, cancelled, or retried output. This cache
@@ -658,6 +698,15 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                 }
                 catch (error) {
                     failure = asUpstreamError(error);
+                    // The provider already finished; losing only its trailing usage must not drop that frame.
+                    if (!signal.aborted) {
+                        try {
+                            flushFinal();
+                        }
+                        catch {
+                            // Report the original upstream failure below.
+                        }
+                    }
                     accountLease?.release({
                         status: failure.status,
                         retryAfterMs: failure.googleRateLimit

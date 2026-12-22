@@ -151,6 +151,7 @@ describe('compaction provider options', () => {
       expect(applyRequestOptions({}, config, 'openai', true, effort)).toEqual({
         reasoning_effort: effort,
         stream: true,
+        stream_options: { include_usage: true },
         output_config: { format: { type: 'json' } },
       });
       expect(JSON.stringify(config)).toBe(snapshot);

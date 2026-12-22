@@ -244,7 +244,8 @@ export async function runCustomModelRequest(
   let completed = false;
   let upstreamOutput = false;
   const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120_000, 120_000));
-  let failure = new UpstreamError('No configured model is currently available.', 503);
+  const noModelFailure = new UpstreamError('No configured model is currently available.', 503);
+  let failure = noModelFailure;
   let effectiveModel = primary;
   const diagnostic = beginDiagnosticRequest({
     model: primary.name,
@@ -252,6 +253,23 @@ export async function runCustomModelRequest(
     stream: isStream,
     kind,
   });
+
+  const isFinal = (candidate: unknown) => {
+    const reason = (candidate as { finishReason?: string } | null)?.finishReason;
+    return !!reason && reason !== 'OTHER';
+  };
+  const usageFields = () => {
+    const { inputTokens, outputTokens, cachedTokens } = diagnostic.usage();
+    if (inputTokens === undefined && outputTokens === undefined) return {};
+    return {
+      usageMetadata: {
+        promptTokenCount: inputTokens ?? 0,
+        candidatesTokenCount: outputTokens ?? 0,
+        totalTokenCount: (inputTokens ?? 0) + (outputTokens ?? 0),
+        ...(cachedTokens !== undefined ? { cachedContentTokenCount: cachedTokens } : {}),
+      },
+    };
+  };
 
   const writeCandidate = (candidate: unknown) => {
     if (signal.aborted || res.destroyed) throw new Error('Cancelled');
@@ -263,7 +281,7 @@ export async function runCustomModelRequest(
         'Cache-Control': 'no-cache',
         'X-Accel-Buffering': 'no',
       });
-    res.write(`data: ${JSON.stringify(envelope({ candidates: [routed] }, cloudEnvelope))}\n\n`);
+    res.write(`data: ${JSON.stringify(envelope({ candidates: [routed], ...(isFinal(candidate) ? usageFields() : {}) }, cloudEnvelope))}\n\n`);
   };
 
   try {
@@ -279,6 +297,12 @@ export async function runCustomModelRequest(
       const circuitKey = JSON.stringify([model.name, model.apiUrl, model.apiFormat || model.provider]);
       if (!circuits.acquire(circuitKey, model.circuitBreaker)) {
         counts.circuitSkips += 1;
+        // Keep a real upstream failure from an earlier model; only replace the generic text.
+        if (failure === noModelFailure)
+          failure = new UpstreamError(
+            `${model.displayName || model.name} is paused after repeated failures. Try again in up to ${Math.ceil((model.circuitBreaker?.cooldownMs ?? 30_000) / 1000)}s or choose another model.`,
+            503,
+          );
         continue;
       }
       if (modelIndex > 0) counts.fallbacks += 1;
@@ -293,6 +317,15 @@ export async function runCustomModelRequest(
       const attemptsAllowed = retries + Math.max(0, accountCount - 1);
       for (let attempt = 0; attempt <= attemptsAllowed; attempt++) {
         const stateKey = randomUUID();
+        // OpenAI-compatible usage arrives after the finish chunk, so that frame waits for it.
+        let heldFinal: unknown;
+        let streamDone = false;
+        const flushFinal = () => {
+          if (heldFinal === undefined) return;
+          const candidate = heldFinal;
+          heldFinal = undefined;
+          writeCandidate(candidate);
+        };
         let replayReasoning = '';
         const replayCalls: unknown[] = [];
         let replayOverflow = false;
@@ -499,6 +532,8 @@ export async function runCustomModelRequest(
                 terminal = true;
                 // Some compatible endpoints omit finish_reason. Flush remaining
                 // text/tools through validation, but never replay a finalized context.
+                streamDone = true;
+                flushFinal();
                 if (format !== 'openai' || !activeStreamContexts.has(stateKey)) return;
                 chunk = { choices: [{ delta: {}, finish_reason: 'stop' }] };
               } else {
@@ -571,7 +606,11 @@ export async function runCustomModelRequest(
                 if (mapped.content?.parts?.length) emitted = true;
                 if (mapped.finishReason && mapped.finishReason !== 'OTHER') finalReason = true;
                 // A role-only or empty completion must not commit headers and prevent fallback.
-                if (emitted) writeCandidate(mapped);
+                if (emitted) {
+                  flushFinal();
+                  if (format === 'openai' && !streamDone && isFinal(mapped)) heldFinal = mapped;
+                  else writeCandidate(mapped);
+                }
               }
             };
             const drain = () => {
@@ -595,6 +634,7 @@ export async function runCustomModelRequest(
             if (buffer) buffer += '\n';
             drain();
             event();
+            flushFinal();
             if (!emitted) throw new UpstreamError('Upstream returned an empty stream.');
             if (!terminal) throw new UpstreamError('Upstream stream ended before completion.', 502, false);
             if (!finalReason) writeCandidate({ content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 });
@@ -672,8 +712,9 @@ export async function runCustomModelRequest(
             } else {
               prepared.context.modelName = effectiveModel.name;
               const routed = subagentRouting.rewriteResponse(mapped, prepared.context, resolveSubagent);
+              const response = { ...(routed as Record<string, unknown>), ...usageFields() };
               res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify(envelope(routed, cloudEnvelope)));
+              res.end(JSON.stringify(envelope(response, cloudEnvelope)));
             }
           }
           // Do not retain partial, failed, cancelled, or retried output. This cache
@@ -691,6 +732,14 @@ export async function runCustomModelRequest(
           return;
         } catch (error) {
           failure = asUpstreamError(error);
+          // The provider already finished; losing only its trailing usage must not drop that frame.
+          if (!signal.aborted) {
+            try {
+              flushFinal();
+            } catch {
+              // Report the original upstream failure below.
+            }
+          }
           accountLease?.release({
             status: failure.status,
             retryAfterMs: failure.googleRateLimit

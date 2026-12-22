@@ -68,6 +68,9 @@ function beginDiagnosticRequest(input) {
                 update('cachedTokens', u.cachedContentTokenCount);
             }
         },
+        usage() {
+            return { ...usage };
+        },
         finish(result) {
             if (finished)
                 return;

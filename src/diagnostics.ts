@@ -86,6 +86,9 @@ export function beginDiagnosticRequest(input: {
         update('cachedTokens', u.cachedContentTokenCount);
       }
     },
+    usage() {
+      return { ...usage };
+    },
     finish(result: { outcome: DiagnosticOutcome; status?: number; model?: string; provider?: string }): void {
       if (finished) return;
       finished = true;
